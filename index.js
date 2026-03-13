@@ -18,11 +18,33 @@ const cdp = require('./src/cdp');
 // ---------------------------------------------------------------------------
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const AUTHORIZED_CHAT_ID = process.env.AUTHORIZED_CHAT_ID?.toString();
+const AUTHORIZED_WORKSPACE_ROOT = process.env.AUTHORIZED_WORKSPACE_ROOT
+    ? path.resolve(process.env.AUTHORIZED_WORKSPACE_ROOT)
+    : null;
 
 if (!BOT_TOKEN) { console.error('❌ BOT_TOKEN is not set in .env'); process.exit(1); }
 if (!AUTHORIZED_CHAT_ID) { console.error('❌ AUTHORIZED_CHAT_ID is not set in .env'); process.exit(1); }
+if (!AUTHORIZED_WORKSPACE_ROOT) {
+    console.warn('⚠️  AUTHORIZED_WORKSPACE_ROOT not set — /open can access any path!');
+} else {
+    console.log(`🔒 Workspace locked to: ${AUTHORIZED_WORKSPACE_ROOT}`);
+    if (!fs.existsSync(AUTHORIZED_WORKSPACE_ROOT)) {
+        fs.mkdirSync(AUTHORIZED_WORKSPACE_ROOT, { recursive: true });
+    }
+}
 
 const bot = new Telegraf(BOT_TOKEN);
+
+// ---------------------------------------------------------------------------
+// Helper: validate that a path is inside the workspace root (security)
+// ---------------------------------------------------------------------------
+function isPathAllowed(targetPath) {
+    if (!AUTHORIZED_WORKSPACE_ROOT) return true; // no restriction set
+    const resolved = path.resolve(targetPath);
+    // Ensure the resolved path starts with the workspace root
+    return resolved === AUTHORIZED_WORKSPACE_ROOT ||
+           resolved.startsWith(AUTHORIZED_WORKSPACE_ROOT + path.sep);
+}
 
 // ---------------------------------------------------------------------------
 // State
@@ -39,7 +61,7 @@ const state = {
 // ---------------------------------------------------------------------------
 const KNOWN_COMMANDS = new Set([
     'stop', 'status', 'new', 'screen', 'screenshot',
-    'help', 'models', 'auto', 'conversation', 'history'
+    'help', 'models', 'auto', 'conversation', 'history', 'open'
 ]);
 
 // ---------------------------------------------------------------------------
@@ -121,6 +143,7 @@ Single‑word commands are auto‑detected (no \`/\` needed).
 \`/stop\` — Stop the current AI generation
 \`/new\` — Start a fresh conversation
 \`/status\` — Check if the AI is busy or idle
+\`/open <dir>\` — Remotely open a folder in the IDE
 \`/conversation\` — Show the full current chat history
 
 🖼 *Visual*
@@ -180,6 +203,41 @@ bot.command('new', async ctx => {
         await cdp.startNewChat(conn);
         conn.ws.close();
         ctx.reply('🆕 New chat session started!');
+    } catch (err) {
+        ctx.reply(`❌ Error: ${err.message}`);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// /open <path> — Open a folder in IDE (with workspace isolation guard)
+// ---------------------------------------------------------------------------
+bot.command('open', async ctx => {
+    const pathArg = ctx.message.text.split(' ').slice(1).join(' ').trim();
+    if (!pathArg) return ctx.reply('Usage: `/open <directory>`\nExample: `/open /home/raid/myproject`', { parse_mode: 'Markdown' });
+
+    const resolved = path.resolve(pathArg);
+
+    // 🔒 Security: block paths outside the workspace root
+    if (!isPathAllowed(resolved)) {
+        return ctx.reply(
+            `🚫 *Access Denied*\n\nYou can only open folders inside:\n\`${AUTHORIZED_WORKSPACE_ROOT}\`\n\nRequested: \`${resolved}\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    // Create the folder if it doesn't exist yet
+    if (!fs.existsSync(resolved)) {
+        fs.mkdirSync(resolved, { recursive: true });
+        await ctx.reply(`📁 Created new folder: \`${resolved}\``, { parse_mode: 'Markdown' });
+    }
+
+    await ctx.reply(`📂 Opening: *${resolved}* ...`, { parse_mode: 'Markdown' });
+    try {
+        const conn = await getConnection();
+        const res = await cdp.openFolder(conn, resolved);
+        conn.ws.close();
+        if (res?.ok) ctx.reply('✅ Folder opened in IDE!');
+        else ctx.reply(`❌ Failed to open folder: ${res?.reason || res?.error || 'Unknown error'}`);
     } catch (err) {
         ctx.reply(`❌ Error: ${err.message}`);
     }
@@ -397,8 +455,9 @@ bot.on('text', async ctx => {
                     {
                         parse_mode: 'Markdown',
                         ...Markup.inlineKeyboard([
-                            Markup.button.callback('📄 View Full Response', 'view_response'),
-                            Markup.button.callback('📸 View Screenshot', 'view_screenshot'),
+                            [Markup.button.callback('📄 View Full Response', 'view_response')],
+                            [Markup.button.callback('📸 View Screenshot', 'view_screenshot')],
+                            [Markup.button.callback('🔍 View Diff (Screenshot)', 'view_screenshot')]
                         ])
                     }
                 );
@@ -462,8 +521,11 @@ function downloadFile(url, dest) {
 // ---------------------------------------------------------------------------
 async function sendStartupMessage() {
     try {
+        const workspaceLine = AUTHORIZED_WORKSPACE_ROOT
+            ? `\n🔒 Workspace locked to: \`${AUTHORIZED_WORKSPACE_ROOT}\``
+            : '\n⚠️ No workspace restriction set.';
         await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID,
-            `🛰️ *Antigravity Server Control Online*\n\nBot is connected and ready. Send \`/help\` to see all commands.`,
+            `🛰️ *Antigravity Server Control Online*${workspaceLine}\n\nSend \`/help\` to see all commands.`,
             { parse_mode: 'Markdown' }
         );
     } catch (_) {}

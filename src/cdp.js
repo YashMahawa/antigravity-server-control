@@ -165,6 +165,28 @@ async function startNewChat(cdp) {
     })()`);
 }
 
+/** Remotely open a folder in the IDE workspace */
+async function openFolder(cdp, folderPath) {
+    const safePath = JSON.stringify(folderPath);
+    return await evalInContexts(cdp, `(async () => {
+        try {
+            // Evaluated in the context of the VS Code workbench
+            if (typeof vscode !== 'undefined' && vscode.commands) {
+                await vscode.commands.executeCommand('vscode.openFolder', { path: ${safePath} });
+                return { ok: true };
+            }
+            // Fallback for different environments
+            if (window.parent && window.parent.vscode) {
+                await window.parent.vscode.commands.executeCommand('vscode.openFolder', { path: ${safePath} });
+                return { ok: true };
+            }
+            return { ok: false, reason: 'vscode_api_not_found' };
+        } catch (e) {
+            return { ok: false, error: e.message };
+        }
+    })()`);
+}
+
 /** Fetch the list of available AI models by opening the model dropdown */
 async function listModels(cdp) {
     const models = await evalInContexts(cdp, `(async () => {
@@ -366,4 +388,5 @@ module.exports = {
     takeScreenshot,
     injectFile,
     waitForCompletion,
+    openFolder,
 };
