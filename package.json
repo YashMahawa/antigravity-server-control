@@ -10,7 +10,8 @@
     "smoke": "node scripts/smoke-test.js",
     "xvfb:local": "bash scripts/prepare-local-xvfb.sh",
     "profile:export": "bash scripts/export-antigravity-profile.sh",
-    "profile:import": "bash scripts/import-antigravity-profile.sh"
+    "profile:import": "bash scripts/import-antigravity-profile.sh",
+    "profile:migrate": "bash scripts/migrate-antigravity-profile.sh"
   },
   "keywords": [],
   "author": "",

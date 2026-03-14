@@ -19,6 +19,7 @@ Operate a remote Antigravity IDE from Telegram using Chrome DevTools Protocol (C
 - `scripts/smoke-test.js` — checks CDP/model access.
 - `scripts/export-antigravity-profile.sh` — export signed-in profile from laptop.
 - `scripts/import-antigravity-profile.sh` — import profile archive on server.
+- `scripts/migrate-antigravity-profile.sh` — one-step laptop→server profile migration.
 
 ## Quick start (fresh server)
 
@@ -57,6 +58,32 @@ npm run smoke
 ## Copy existing Antigravity login/config from laptop to server
 
 This is the fastest path for new users who are already signed in locally.
+
+### One-step (recommended)
+
+Run this from your laptop in this repo:
+
+```bash
+npm run profile:migrate -- <server-user>@<server-host> --service-prefix <service-prefix>
+```
+
+Example:
+
+```bash
+npm run profile:migrate -- raid@10.36.16.97 --service-prefix agsc-yash
+```
+
+This single command exports local profile, uploads it, imports on server, and restarts `<service-prefix>-ide` + `<service-prefix>-bot`.
+
+Useful options:
+
+```bash
+npm run profile:migrate -- <server> --source ~/.config/Antigravity --remote-data-dir ~/.antigravity-server-data --service-prefix agsc-myinstance
+```
+
+```bash
+npm run profile:migrate -- <server> --no-restart
+```
 
 ### On laptop/workstation
 
