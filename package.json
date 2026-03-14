@@ -1,14 +1,19 @@
 {
   "name": "antigravity-server-control",
   "version": "1.0.0",
-  "description": "",
+  "description": "Telegram control bridge for Antigravity running over CDP",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node index.js"
+    "start": "node index.js",
+    "setup": "bash setup.sh --yes",
+    "auth:url": "node scripts/auth-link.js",
+    "smoke": "node scripts/smoke-test.js",
+    "xvfb:local": "bash scripts/prepare-local-xvfb.sh",
+    "profile:export": "bash scripts/export-antigravity-profile.sh",
+    "profile:import": "bash scripts/import-antigravity-profile.sh"
   },
   "keywords": [],
-  "author": "Yash Mahawar",
+  "author": "",
   "license": "MIT",
   "dependencies": {
     "dotenv": "^17.3.1",

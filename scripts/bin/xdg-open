@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+capture_file="${AG_EXTERNAL_OPEN_CAPTURE_FILE:-}"
+now="$(date +%s)"
+
+if [[ -n "$capture_file" ]]; then
+  mkdir -p "$(dirname "$capture_file")"
+  target="${1:-}"
+  printf '{"ts":%s,"tool":"xdg-open","target":"%s"}\n' "$now" "$(printf '%s' "$target" | sed 's/\\/\\\\/g; s/"/\\"/g')" >> "$capture_file"
+fi
+
+if [[ "${AG_FORWARD_EXTERNAL_OPEN:-0}" == "1" ]] && [[ -x /usr/bin/xdg-open ]]; then
+  exec /usr/bin/xdg-open "$@"
+fi
+
+exit 0

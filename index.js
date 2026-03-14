@@ -6,78 +6,127 @@
 
 require('dotenv').config();
 const { Telegraf, Markup } = require('telegraf');
+const { exec, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const os = require('os');
+const util = require('util');
 
+const execAsync = util.promisify(exec);
 const cdp = require('./src/cdp');
 
 // ---------------------------------------------------------------------------
 // Config & Validation
 // ---------------------------------------------------------------------------
+const BOT_DIR = __dirname;
+const DEFAULT_WORKSPACE_ROOT = path.dirname(BOT_DIR);
+const DEFAULT_INSTANCE_NAME = path.basename(DEFAULT_WORKSPACE_ROOT)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'default';
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const AUTHORIZED_CHAT_ID = process.env.AUTHORIZED_CHAT_ID?.toString();
-const AUTHORIZED_WORKSPACE_ROOT = process.env.AUTHORIZED_WORKSPACE_ROOT
-    ? path.resolve(process.env.AUTHORIZED_WORKSPACE_ROOT)
-    : null;
+const AUTHORIZED_WORKSPACE_ROOT = path.resolve(process.env.AUTHORIZED_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT);
+const SERVICE_PREFIX = process.env.SERVICE_PREFIX || `agsc-${DEFAULT_INSTANCE_NAME}`;
+const IDE_SERVICE = `${SERVICE_PREFIX}-ide`;
+const AG_USER_DATA_DIR = path.resolve(process.env.AG_USER_DATA_DIR || path.join(AUTHORIZED_WORKSPACE_ROOT, '.antigravity-server-data'));
+const AG_EXTERNAL_OPEN_CAPTURE_FILE = path.resolve(process.env.AG_EXTERNAL_OPEN_CAPTURE_FILE || path.join(AG_USER_DATA_DIR, 'external-open.jsonl'));
+const AUTO_ALLOW_DEFAULT = /^(1|true|yes|on)$/i.test(String(process.env.AUTO_ALLOW || '').trim());
+
+function resolveExecutable(cmd, extraCandidates = []) {
+    const pathHit = spawnSync('bash', ['-lc', `command -v ${cmd}`], { encoding: 'utf8' });
+    const candidates = [];
+    if (pathHit.status === 0 && pathHit.stdout.trim()) candidates.push(pathHit.stdout.trim());
+    candidates.push(...extraCandidates);
+    return candidates.find(candidate => candidate && fs.existsSync(candidate)) || null;
+}
+
+const AG_BIN = process.env.AG_BIN
+    ? path.resolve(process.env.AG_BIN)
+    : resolveExecutable('antigravity', [
+        path.join(os.homedir(), 'Antigravity', 'antigravity'),
+        path.join(os.homedir(), '.local', 'bin', 'antigravity'),
+    ]);
 
 if (!BOT_TOKEN) { console.error('❌ BOT_TOKEN is not set in .env'); process.exit(1); }
 if (!AUTHORIZED_CHAT_ID) { console.error('❌ AUTHORIZED_CHAT_ID is not set in .env'); process.exit(1); }
-if (!AUTHORIZED_WORKSPACE_ROOT) {
-    console.warn('⚠️  AUTHORIZED_WORKSPACE_ROOT not set — /open can access any path!');
-} else {
-    console.log(`🔒 Workspace locked to: ${AUTHORIZED_WORKSPACE_ROOT}`);
-    if (!fs.existsSync(AUTHORIZED_WORKSPACE_ROOT)) {
-        fs.mkdirSync(AUTHORIZED_WORKSPACE_ROOT, { recursive: true });
-    }
+console.log(`🔒 Workspace locked to: ${AUTHORIZED_WORKSPACE_ROOT}`);
+if (!fs.existsSync(AUTHORIZED_WORKSPACE_ROOT)) {
+    fs.mkdirSync(AUTHORIZED_WORKSPACE_ROOT, { recursive: true });
 }
 
 const bot = new Telegraf(BOT_TOKEN);
+
+// Logging middleware
+bot.use(async (ctx, next) => {
+    const from = ctx.from?.username || ctx.from?.id || 'unknown';
+    const text = ctx.message?.text || (ctx.callbackQuery ? `callback: ${ctx.callbackQuery.data}` : 'other');
+    console.log(`[Bot] Request from ${from}: ${text}`);
+    return next();
+});
 
 // ---------------------------------------------------------------------------
 // Helper: validate that a path is inside the workspace root (security)
 // ---------------------------------------------------------------------------
 function isPathAllowed(targetPath) {
-    if (!AUTHORIZED_WORKSPACE_ROOT) return true; // no restriction set
     const resolved = path.resolve(targetPath);
-    // Ensure the resolved path starts with the workspace root
     return resolved === AUTHORIZED_WORKSPACE_ROOT ||
            resolved.startsWith(AUTHORIZED_WORKSPACE_ROOT + path.sep);
 }
+
+function resolveWorkspacePath(inputPath) {
+    if (!inputPath) return AUTHORIZED_WORKSPACE_ROOT;
+    return path.isAbsolute(inputPath)
+        ? path.resolve(inputPath)
+        : path.resolve(AUTHORIZED_WORKSPACE_ROOT, inputPath);
+}
+
+function quoteSystemdArg(value) {
+    return `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
+function hasUserSystemd() {
+    return fs.existsSync(path.join(os.homedir(), '.config/systemd/user'));
+}
+
+// Bot Init
+// ---------------------------------------------------------------------------
+// (Middleware already added above)
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 const state = {
-    autoAllow: false,        // Auto-approve "Allow/Run" prompts
-    pendingPrompt: null,     // Callback for pending Telegram approval request
-    isWatching: false,       // Whether we are currently watching for a completion
-    cdpConn: null,           // Active CDP connection (reused during watching)
+    autoAllow: AUTO_ALLOW_DEFAULT,
+    isWatching: false,
 };
 
 // ---------------------------------------------------------------------------
-// Known commands for smart routing (no slash needed)
+// Known single-word commands for smart routing (no slash needed)
 // ---------------------------------------------------------------------------
-const KNOWN_COMMANDS = new Set([
-    'stop', 'status', 'new', 'screen', 'screenshot',
-    'help', 'models', 'auto', 'conversation', 'history', 'open'
-]);
+const COMMAND_MAP = {
+    'stop': 'stop', 'status': 'status', 'new': 'new',
+    'screen': 'screen', 'screenshot': 'screen',
+    'help': 'help', 'models': 'models', 'login': 'login',
+    'conversation': 'conversation', 'history': 'conversation',
+    'auto': 'auto', 'shutdown': 'shutdown', 'restart': 'restart',
+};
 
 // ---------------------------------------------------------------------------
-// Auth middleware
+// Auth middleware — ONLY your chat ID can use the bot
 // ---------------------------------------------------------------------------
 bot.use((ctx, next) => {
     const fromId = ctx.chat?.id?.toString();
     if (fromId !== AUTHORIZED_CHAT_ID) {
-        console.log(`Unauthorized request from chat_id: ${fromId}`);
+        console.log(`[BLOCKED] Unauthorized request from chat_id: ${fromId}`);
         return;
     }
     return next();
 });
 
 // ---------------------------------------------------------------------------
-// Helper: get a fresh CDP connection
+// Helper: get a fresh CDP connection (always fresh to avoid stale WS)
 // ---------------------------------------------------------------------------
 async function getConnection() {
     const url = await cdp.discoverCDP();
@@ -85,28 +134,74 @@ async function getConnection() {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: format AI text as clean Telegram Markdown
-// Converts code fences, headings, and bold/italic syntax properly.
+// Helper: safely close a CDP connection
 // ---------------------------------------------------------------------------
-function formatForTelegram(text) {
-    if (!text) return '_No response text found._';
+function safeClose(conn) {
+    try { conn?.close?.(); } catch (_) {}
+}
 
-    // Escape characters that break Telegram MarkdownV2 outside code blocks
-    // Strategy: split on code fences, escape only prose, keep code blocks intact
-    const parts = text.split(/(```[\s\S]*?```)/g);
-    return parts.map((part, i) => {
-        if (i % 2 === 1) return part; // code block – keep as-is
-        return part
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
-    }).join('');
+function readCapturedExternalUrl(sinceMs = 0) {
+    try {
+        if (!fs.existsSync(AG_EXTERNAL_OPEN_CAPTURE_FILE)) return null;
+        const lines = fs.readFileSync(AG_EXTERNAL_OPEN_CAPTURE_FILE, 'utf8')
+            .split('\n')
+            .map(line => line.trim())
+            .filter(Boolean);
+
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const entry = JSON.parse(lines[i]);
+            const tsMs = Number(entry.ts || 0) * 1000;
+            const target = String(entry.target || '');
+            if (tsMs < sinceMs) continue;
+            if (!/^https?:\/\//i.test(target)) continue;
+            if (/127\.0\.0\.1|localhost/i.test(target)) continue;
+            return target;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function parseLoginUrlDetails(loginUrl) {
+    try {
+        const parsed = new URL(loginUrl);
+        const redirectUri = parsed.searchParams.get('redirect_uri');
+        const redirect = redirectUri ? new URL(redirectUri) : null;
+        return {
+            host: parsed.hostname,
+            redirectHost: redirect ? redirect.hostname : null,
+            redirectPort: redirect ? redirect.port : null,
+        };
+    } catch (_) {
+        return {
+            host: null,
+            redirectHost: null,
+            redirectPort: null,
+        };
+    }
+}
+
+function appendExternalOpenCapture(target, tool = 'telegram-auth') {
+    if (!target || !AG_EXTERNAL_OPEN_CAPTURE_FILE) return false;
+    const payload = {
+        ts: Math.floor(Date.now() / 1000),
+        tool,
+        target,
+    };
+    fs.mkdirSync(path.dirname(AG_EXTERNAL_OPEN_CAPTURE_FILE), { recursive: true });
+    fs.appendFileSync(AG_EXTERNAL_OPEN_CAPTURE_FILE, `${JSON.stringify(payload)}\n`, 'utf8');
+    return true;
+}
+
+function escHtml(str) {
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 // ---------------------------------------------------------------------------
-// Auto-allow polling loop
+// Auto-allow polling loop (runs while agent is active)
 // ---------------------------------------------------------------------------
 let autoAllowInterval = null;
+let idleAutoAllowInterval = null;
+let lastAutoApprovalNotice = { label: '', at: 0 };
 
 function startAutoAllowWatcher(conn) {
     if (autoAllowInterval) return;
@@ -117,8 +212,8 @@ function startAutoAllowWatcher(conn) {
             if (prompt?.found) {
                 await cdp.clickAllow(conn);
                 await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID,
-                    `🤖 *Auto-Allow:* Automatically approved: _${prompt.label}_`,
-                    { parse_mode: 'Markdown' }
+                    `🤖 <b>Auto-Approved:</b> <i>${escHtml(prompt.label)}</i>`,
+                    { parse_mode: 'HTML' }
                 );
             }
         } catch (_) {}
@@ -129,53 +224,231 @@ function stopAutoAllowWatcher() {
     if (autoAllowInterval) { clearInterval(autoAllowInterval); autoAllowInterval = null; }
 }
 
+function startIdleAutoAllowWatcher() {
+    if (idleAutoAllowInterval) return;
+    idleAutoAllowInterval = setInterval(async () => {
+        if (!state.autoAllow || state.isWatching) return;
+
+        let conn;
+        try {
+            conn = await getConnection();
+            const prompt = await cdp.detectPendingPrompts(conn);
+            if (!prompt?.found) return;
+
+            const clicked = await cdp.clickAllow(conn);
+            if (!clicked?.ok) return;
+
+            const now = Date.now();
+            const label = String(prompt.label || 'Unknown action');
+            if (label !== lastAutoApprovalNotice.label || now - lastAutoApprovalNotice.at > 7000) {
+                lastAutoApprovalNotice = { label, at: now };
+                await bot.telegram.sendMessage(
+                    AUTHORIZED_CHAT_ID,
+                    `🤖 <b>Auto-Approved:</b> <i>${escHtml(label)}</i>`,
+                    { parse_mode: 'HTML' }
+                );
+            }
+        } catch (_) {
+        } finally {
+            safeClose(conn);
+        }
+    }, 4000);
+}
+
+async function runFinalAutoApproveSweep(conn) {
+    for (let i = 0; i < 6; i++) {
+        try {
+            const prompt = await cdp.detectPendingPrompts(conn);
+            if (prompt?.found) {
+                const clicked = await cdp.clickAllow(conn);
+                if (clicked?.ok) {
+                    await bot.telegram.sendMessage(
+                        AUTHORIZED_CHAT_ID,
+                        `🤖 <b>Auto-Approved:</b> <i>${escHtml(prompt.label)}</i>`,
+                        { parse_mode: 'HTML' }
+                    );
+                }
+            }
+        } catch (_) {}
+        await new Promise(resolve => setTimeout(resolve, 500));
+    }
+}
+
 // ---------------------------------------------------------------------------
-// /help — All commands
+// /help
 // ---------------------------------------------------------------------------
-const HELP_TEXT = `
-🛰 *Antigravity Server Control — Command List*
+const HELP_TEXT = `🛰 <b>Antigravity Server Control</b>
 
-📤 *Sending Prompts*
-Just type any message to send it to the AI.
-Single‑word commands are auto‑detected (no \`/\` needed).
+<b>📤 Sending Prompts</b>
+Just type any message — it goes to the AI.
+Single-word commands work without <code>/</code> (e.g. just type <code>stop</code>).
 
-🤖 *AI Control*
-\`/stop\` — Stop the current AI generation
-\`/new\` — Start a fresh conversation
-\`/status\` — Check if the AI is busy or idle
-\`/open <dir>\` — Remotely open a folder in the IDE
-\`/conversation\` — Show the full current chat history
+<b>🤖 AI Control</b>
+<code>/stop</code> — Stop current AI generation
+<code>/new</code> — Start a fresh conversation
+<code>/status</code> — Check if AI is idle or running
+<code>/login</code> — Open Google sign-in and return the login URL
+<code>/auth &lt;antigravity://...&gt;</code> — Inject OAuth callback URL into running IDE
+<code>/open &lt;dir&gt;</code> — Open a folder in the IDE
+<code>/conversation</code> — Show full chat history
 
-🖼 *Visual*
-\`/screen\` — Take a headless screenshot of the IDE (works on servers)
+<b>🔴 Server Control</b>
+<code>/shutdown</code> — Stop all services (with confirmation)
+<code>/restart</code> — Restart all services (with confirmation)
 
-🔀 *Model Switching*
-\`/models\` — List all available AI models (fetched live from IDE)
-\`/model <name>\` — Switch to a model by name (partial match OK)
-Example: \`/model claude\`
+<b>🖼 Visual</b>
+<code>/screen</code> — Headless screenshot via CDP (works on servers!)
 
-🔐 *Approval Mode*
-\`/auto on\` — Auto‑approve all "Allow" / "Run Code" requests
-\`/auto off\` — Manual mode: Approve/Reject appears as Telegram buttons
-\`/auto\` — Show current mode
+<b>🔀 Model Switching</b>
+<code>/models</code> — List models (fetched live from IDE)
 
-❓ *Other*
-\`/help\` — Show this message
-`;
+<b>🔐 Approval Mode</b>
+<code>/auto on</code> — Auto-approve all Allow/Run prompts
+<code>/auto off</code> — Manual: buttons appear for each prompt
+<code>/auto</code> — Show current mode`;
 
-bot.command('help', ctx => ctx.replyWithMarkdown(HELP_TEXT));
+bot.command('help', ctx => ctx.reply(HELP_TEXT, { parse_mode: 'HTML' }));
 
 // ---------------------------------------------------------------------------
 // /status
 // ---------------------------------------------------------------------------
-bot.command('status', async ctx => {
+
+bot.command('auth', async ctx => {
+    const url = ctx.message.text.split(' ').slice(1).join(' ').trim();
+    if (!url || !url.startsWith('antigravity://')) {
+        return ctx.reply('❌ Please provide the full antigravity:// URL\nUsage: /auth antigravity://...');
+    }
+
+    let conn;
     try {
-        const conn = await getConnection();
+        const wroteCapture = appendExternalOpenCapture(url, 'telegram-auth');
+
+        conn = await getConnection();
+        const injectResult = await cdp.injectExternalUri(conn, url);
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const authenticated = await cdp.isAuthenticated(conn);
+        safeClose(conn);
+
+        if (authenticated) {
+            return ctx.reply('✅ Authentication callback accepted by IDE. You should now be signed in.');
+        }
+
+        const parts = [];
+        if (wroteCapture) parts.push('capture-file written');
+        if (injectResult?.ok) parts.push(`runtime injection: ${injectResult.via || 'ok'}`);
+        else parts.push(`runtime injection failed: ${injectResult?.reason || 'unknown'}`);
+
+        return ctx.reply(
+            `⚠️ Callback sent but login is not confirmed yet.\n${parts.join(' | ')}\n\nRun /screen to verify UI state, then retry /auth if needed.`,
+        );
+    } catch (e) {
+        safeClose(conn);
+        ctx.reply('Error: ' + e.message);
+    }
+});
+
+bot.command('status', async ctx => {
+    let conn;
+    try {
+        conn = await getConnection();
         const busy = await cdp.isGenerating(conn);
-        conn.ws.close();
-        ctx.reply(busy ? '⏳ Agent is currently *running*.' : '✅ Agent is *idle* and ready.', { parse_mode: 'Markdown' });
+        safeClose(conn);
+        const autoMode = state.autoAllow ? ' | Auto-Allow: ✅ ON' : ' | Auto-Allow: 🔒 OFF';
+        ctx.reply(
+            busy
+                ? `⏳ Agent is currently <b>running</b>${autoMode}`
+                : `✅ Agent is <b>idle</b> and ready${autoMode}`,
+            { parse_mode: 'HTML' }
+        );
     } catch (err) {
-        ctx.reply(`❌ Connection Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ <b>Connection Error:</b> ${escHtml(err.message)}\n\nIs Antigravity running with <code>--remote-debugging-port=${process.env.CDP_PORT || 7800}</code>?`, { parse_mode: 'HTML' });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// /login
+// ---------------------------------------------------------------------------
+bot.command('login', async ctx => {
+    console.log(`[Bot] /login command triggered by ${ctx.from?.username || ctx.from?.id}`);
+    let conn;
+    try {
+        await ctx.reply('🔐 Opening Google sign-in...');
+        const startedAt = Date.now();
+        conn = await getConnection();
+        const loginFlowPromise = cdp.startLoginFlow(conn)
+            .then((res) => ({ kind: 'flow', res }))
+            .catch((err) => ({ kind: 'flow', res: { ok: false, reason: err.message } }));
+
+        const capturePromise = (async () => {
+            for (let i = 0; i < 80; i++) {
+                const url = readCapturedExternalUrl(startedAt);
+                if (url) return { kind: 'capture', url };
+                await new Promise(r => setTimeout(r, 500));
+            }
+            return { kind: 'capture-timeout' };
+        })();
+
+        const first = await Promise.race([loginFlowPromise, capturePromise]);
+        let result = null;
+        let capturedUrl = null;
+
+        if (first.kind === 'capture') {
+            capturedUrl = first.url;
+            const maybeFlow = await Promise.race([
+                loginFlowPromise,
+                new Promise(resolve => setTimeout(() => resolve(null), 1500)),
+            ]);
+            if (maybeFlow?.kind === 'flow') result = maybeFlow.res;
+        } else if (first.kind === 'flow') {
+            result = first.res;
+            capturedUrl = readCapturedExternalUrl(startedAt);
+            if (!capturedUrl) {
+                for (let i = 0; i < 4; i++) {
+                    await new Promise(r => setTimeout(r, 500));
+                    capturedUrl = readCapturedExternalUrl(startedAt);
+                    if (capturedUrl) break;
+                }
+            }
+        } else {
+            const flowDone = await loginFlowPromise;
+            result = flowDone.res;
+            capturedUrl = readCapturedExternalUrl(startedAt);
+        }
+
+        safeClose(conn);
+
+        if (!capturedUrl) capturedUrl = readCapturedExternalUrl(startedAt);
+        const loginUrl = capturedUrl || result?.url || null;
+
+        if (loginUrl) {
+            const loginDetails = parseLoginUrlDetails(loginUrl);
+            const isExternalUrl = /^https?:\/\//i.test(loginUrl) && !/^(127\.0\.0\.1|localhost)$/i.test(loginDetails.host || '');
+            if (!isExternalUrl && !capturedUrl) {
+                return ctx.reply(
+                    `⚠️ Antigravity opened a non-portable auth URL:\n<code>${escHtml(loginUrl)}</code>\n\nThis usually means the sign-in flow still depends on the server-local browser state. Use <code>/screen</code> to inspect the current page and retry after the Google button is visible.`,
+                    { parse_mode: 'HTML' }
+                );
+            }
+
+            const needsTunnel = /^(127\.0\.0\.1|localhost)$/i.test(loginDetails.redirectHost || '') && loginDetails.redirectPort;
+            const tunnelInstructions = needsTunnel
+                ? `\n\n<b>Before opening the link on your laptop</b>\nRun an SSH tunnel from your laptop to the server:\n<code>ssh -L ${loginDetails.redirectPort}:localhost:${loginDetails.redirectPort} your-server</code>\nThen keep that terminal open while you finish Google sign-in.`
+                : '';
+
+            return ctx.reply(
+                `🔗 <b>Open this URL on your laptop to sign in:</b>\n<code>${escHtml(loginUrl)}</code>${tunnelInstructions}\n\n<b>Laptop steps</b>\n1. Open the link in a normal browser on your laptop.\n2. Sign in with the Google account you want to use for Antigravity.\n3. Complete consent if Google asks for it.\n4. Wait until the browser says the login is complete or you are redirected.\n5. Return to Telegram and run <code>/status</code> or send a prompt.\n\nIf login does not finish, run <code>/screen</code> to inspect the server-side UI and then retry <code>/login</code>.`,
+                { parse_mode: 'HTML' }
+            );
+        }
+
+        return ctx.reply(
+            `⚠️ Could not produce a Google sign-in URL automatically.\nReason: <code>${escHtml(result?.reason || 'unknown')}</code>\nTry <code>/screen</code> to inspect the current login UI.`,
+            { parse_mode: 'HTML' }
+        );
+    } catch (err) {
+        safeClose(conn);
+        ctx.reply(`❌ Login failed: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
@@ -183,14 +456,16 @@ bot.command('status', async ctx => {
 // /stop
 // ---------------------------------------------------------------------------
 bot.command('stop', async ctx => {
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         const res = await cdp.stopGeneration(conn);
-        conn.ws.close();
+        safeClose(conn);
         if (res?.ok) ctx.reply('⏹️ Generation stopped.');
         else ctx.reply('ℹ️ No active generation to stop.');
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
@@ -198,100 +473,155 @@ bot.command('stop', async ctx => {
 // /new
 // ---------------------------------------------------------------------------
 bot.command('new', async ctx => {
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         await cdp.startNewChat(conn);
-        conn.ws.close();
+        safeClose(conn);
         ctx.reply('🆕 New chat session started!');
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
 // ---------------------------------------------------------------------------
-// /open <path> — Open a folder in IDE (with workspace isolation guard)
+// /open <path> — Opens a folder by restarting the IDE service with new path
 // ---------------------------------------------------------------------------
 bot.command('open', async ctx => {
     const pathArg = ctx.message.text.split(' ').slice(1).join(' ').trim();
-    if (!pathArg) return ctx.reply('Usage: `/open <directory>`\nExample: `/open /home/raid/myproject`', { parse_mode: 'Markdown' });
+    if (!pathArg) return ctx.reply(
+        'Usage: <code>/open project-name</code>\nRelative paths open inside the configured workspace root.',
+        { parse_mode: 'HTML' }
+    );
 
-    const resolved = path.resolve(pathArg);
+    const resolved = resolveWorkspacePath(pathArg);
 
-    // 🔒 Security: block paths outside the workspace root
     if (!isPathAllowed(resolved)) {
         return ctx.reply(
-            `🚫 *Access Denied*\n\nYou can only open folders inside:\n\`${AUTHORIZED_WORKSPACE_ROOT}\`\n\nRequested: \`${resolved}\``,
-            { parse_mode: 'Markdown' }
+            `🚫 <b>Access Denied</b>\n\nYou can only open folders inside:\n<code>${escHtml(AUTHORIZED_WORKSPACE_ROOT)}</code>\n\nRequested: <code>${escHtml(resolved)}</code>`,
+            { parse_mode: 'HTML' }
         );
     }
 
-    // Create the folder if it doesn't exist yet
     if (!fs.existsSync(resolved)) {
         fs.mkdirSync(resolved, { recursive: true });
-        await ctx.reply(`📁 Created new folder: \`${resolved}\``, { parse_mode: 'Markdown' });
+        await ctx.reply(`📁 Created: <code>${escHtml(resolved)}</code>`, { parse_mode: 'HTML' });
     }
 
-    await ctx.reply(`📂 Opening: *${resolved}* ...`, { parse_mode: 'Markdown' });
+    await ctx.reply(`📂 Opening <code>${escHtml(resolved)}</code> — restarting IDE service...`, { parse_mode: 'HTML' });
+
     try {
-        const conn = await getConnection();
-        const res = await cdp.openFolder(conn, resolved);
-        conn.ws.close();
-        if (res?.ok) ctx.reply('✅ Folder opened in IDE!');
-        else ctx.reply(`❌ Failed to open folder: ${res?.reason || res?.error || 'Unknown error'}`);
+        let conn;
+        try {
+            conn = await getConnection();
+            const openResult = await cdp.openFolder(conn, resolved);
+            safeClose(conn);
+            if (openResult?.ok) {
+                return await ctx.reply(`✅ Opened <code>${escHtml(resolved)}</code> in the current Antigravity window.`, { parse_mode: 'HTML' });
+            }
+        } catch (_) {
+            safeClose(conn);
+        }
+
+        const overrideDir = path.join(os.homedir(), '.config/systemd/user', `${IDE_SERVICE}.service.d`);
+        const overridePath = `${overrideDir}/workspace.conf`;
+
+        if (hasUserSystemd()) {
+            fs.mkdirSync(overrideDir, { recursive: true });
+            if (!AG_BIN) {
+                throw new Error('AG_BIN is not configured. Run setup.sh or set AG_BIN in .env.');
+            }
+            const cdpPort = process.env.CDP_PORT || '7800';
+
+            fs.writeFileSync(overridePath,
+                `[Service]\nExecStart=\nExecStart=${quoteSystemdArg(AG_BIN)} ${quoteSystemdArg(resolved)} --remote-debugging-port=${cdpPort} --no-sandbox --user-data-dir=${quoteSystemdArg(AG_USER_DATA_DIR)} --disable-workspace-trust\n`
+            );
+
+            await execAsync('systemctl --user daemon-reload');
+            await execAsync(`systemctl --user restart ${IDE_SERVICE}`);
+            return await ctx.reply('✅ IDE restarted with new folder. Use <code>/status</code> to verify.', { parse_mode: 'HTML' });
+        }
+
+        await ctx.reply(`📁 <b>Workspace Changed to:</b> <code>${escHtml(resolved)}</code>\n\nRestart your IDE process so the new workspace is used.`, { parse_mode: 'HTML' });
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        ctx.reply(`⚠️ Could not switch automatically: <code>${escHtml(err.message)}</code>`, { parse_mode: 'HTML' });
     }
 });
 
 // ---------------------------------------------------------------------------
-// /models — Dynamic list from live IDE
+// /models
 // ---------------------------------------------------------------------------
 bot.command('models', async ctx => {
-    await ctx.reply('🔍 Fetching available models from Antigravity...');
+    await ctx.reply('🔍 Fetching models from Antigravity...');
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         const models = await cdp.listModels(conn);
-        conn.ws.close();
+        safeClose(conn);
         if (!models || models.length === 0) {
-            return ctx.reply('❌ Could not detect models. Make sure a chat is open in the IDE.');
+            return ctx.reply('❌ Could not detect models. Make sure a conversation is open in the IDE (Antigravity), then try again.');
         }
-        const list = models.map((m, i) => `${i + 1}. ${m}`).join('\n');
-        ctx.replyWithMarkdown(`🤖 *Available Models:*\n\`\`\`\n${list}\n\`\`\`\nUse \`/model <name>\` to switch.`);
+        
+        // Create buttons (limited to avoid too many buttons in one message)
+        const buttons = models.slice(0, 10).map(m => [Markup.button.callback(m, `selectModel:${m.slice(0, 30)}`)]);
+        
+        ctx.reply(`🤖 <b>Available Models:</b>\nSelect a model below to switch.`, { 
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard(buttons)
+        });
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
 // ---------------------------------------------------------------------------
-// /model <name>
+// /shutdown — Stop all services (with confirmation)
 // ---------------------------------------------------------------------------
-bot.command('model', async ctx => {
-    const name = ctx.message.text.split(' ').slice(1).join(' ').trim();
-    if (!name) return ctx.reply('Usage: `/model <name>`\nExample: `/model claude`', { parse_mode: 'Markdown' });
+bot.command('shutdown', async ctx => {
+    await ctx.reply(
+        '⚠️ <b>Shut down everything?</b>\nThis stops the bot, IDE, and Xvfb on the server.',
+        {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+                Markup.button.callback('🛑 Yes, shut down', 'confirm_shutdown'),
+                Markup.button.callback('❌ Cancel', 'cancel_action'),
+            ])
+        }
+    );
+});
 
-    try {
-        const conn = await getConnection();
-        const res = await cdp.selectModel(conn, name);
-        conn.ws.close();
-        if (res?.ok) ctx.reply(`✅ Switched to: *${res.selected}*`, { parse_mode: 'Markdown' });
-        else ctx.reply(`❌ Could not find a model matching "*${name}*". Use /models to see the list.`, { parse_mode: 'Markdown' });
-    } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
-    }
+// ---------------------------------------------------------------------------
+// /restart — Restart all services (with confirmation)
+// ---------------------------------------------------------------------------
+bot.command('restart', async ctx => {
+    await ctx.reply(
+        '🔄 <b>Restart all services?</b>\nYou\'ll receive a new startup message in ~20 seconds.',
+        {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+                Markup.button.callback('🔄 Yes, restart', 'confirm_restart'),
+                Markup.button.callback('❌ Cancel', 'cancel_action'),
+            ])
+        }
+    );
 });
 
 // ---------------------------------------------------------------------------
 // /screen — Headless CDP screenshot
 // ---------------------------------------------------------------------------
 bot.command(['screen', 'screenshot'], async ctx => {
-    await ctx.reply('📸 Capturing headless screenshot via CDP...');
+    const msg = await ctx.reply('📸 Capturing screenshot via CDP...');
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         const buf = await cdp.takeScreenshot(conn);
-        conn.ws.close();
-        await ctx.replyWithPhoto({ source: buf });
+        safeClose(conn);
+        await ctx.replyWithPhoto({ source: buf }, { caption: `Antigravity IDE — ${new Date().toLocaleTimeString()}` });
     } catch (err) {
-        ctx.reply(`❌ Screenshot failed: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Screenshot failed: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
@@ -302,13 +632,13 @@ bot.command('auto', async ctx => {
     const arg = ctx.message.text.split(' ')[1]?.toLowerCase();
     if (arg === 'on') {
         state.autoAllow = true;
-        ctx.reply('🤖 *Auto-Allow Mode ON*\nAll "Allow" and "Run Code" prompts will be automatically approved.', { parse_mode: 'Markdown' });
+        ctx.reply('🤖 <b>Auto-Allow ON</b>\nAll "Allow" and "Run Code" prompts will be auto-approved.', { parse_mode: 'HTML' });
     } else if (arg === 'off') {
         state.autoAllow = false;
-        ctx.reply('🔐 *Auto-Allow Mode OFF*\nYou will receive Approve/Reject buttons for each prompt.', { parse_mode: 'Markdown' });
+        ctx.reply('🔐 <b>Auto-Allow OFF</b>\nYou\'ll receive Approve/Reject buttons for each prompt.', { parse_mode: 'HTML' });
     } else {
         const status = state.autoAllow ? '✅ ON' : '🔒 OFF';
-        ctx.reply(`Auto-Allow Mode is currently: *${status}*\nUse \`/auto on\` or \`/auto off\` to change.`, { parse_mode: 'Markdown' });
+        ctx.reply(`Auto-Allow is currently: <b>${status}</b>\nUse <code>/auto on</code> or <code>/auto off</code>.`, { parse_mode: 'HTML' });
     }
 });
 
@@ -316,18 +646,19 @@ bot.command('auto', async ctx => {
 // /conversation — Full chat history
 // ---------------------------------------------------------------------------
 bot.command(['conversation', 'history'], async ctx => {
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         const messages = await cdp.getConversation(conn);
-        conn.ws.close();
+        safeClose(conn);
         if (!messages || messages.length === 0) return ctx.reply('No conversation history found.');
-        const combined = messages.join('\n---\n');
-        // Split into 4000-char chunks (Telegram limit)
+        const combined = messages.join('\n─────────────\n');
         for (let i = 0; i < combined.length; i += 3800) {
             await ctx.reply(combined.slice(i, i + 3800));
         }
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
@@ -339,40 +670,103 @@ bot.on('callback_query', async (ctx) => {
     await ctx.answerCbQuery();
 
     if (data === 'view_response') {
-        const conn = await getConnection();
-        const text = await cdp.getLastResponse(conn);
-        conn.ws.close();
-        const formatted = formatForTelegram(text);
-        const chunks = [];
-        for (let i = 0; i < formatted.length; i += 3800) chunks.push(formatted.slice(i, i + 3800));
-        for (const chunk of chunks) await ctx.reply(chunk, { parse_mode: 'HTML' });
+        let conn;
+        try {
+            conn = await getConnection();
+            const text = await cdp.getLastResponse(conn);
+            safeClose(conn);
+            if (!text) {
+                return ctx.reply('ℹ️ No response text found.');
+            }
+            const chunkSize = 3800;
+            for (let i = 0; i < text.length; i += chunkSize) {
+                await ctx.reply(text.slice(i, i + chunkSize));
+            }
+        } catch (err) {
+            safeClose(conn);
+            ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
+
+    } else if (data.startsWith('selectModel:')) {
+        const modelSearch = data.split(':')[1];
+        let conn;
+        try {
+            await ctx.reply(`🔄 Switching to: <b>${escHtml(modelSearch)}</b>...`, { parse_mode: 'HTML' });
+            conn = await getConnection();
+            const res = await cdp.selectModel(conn, modelSearch);
+            safeClose(conn);
+            if (res?.ok) await ctx.reply(`✅ Successfully switched to <b>${escHtml(res.selected)}</b>.`, { parse_mode: 'HTML' });
+            else await ctx.reply(`❌ Failed to switch to <b>${escHtml(modelSearch)}</b>. Reason: <code>${res?.reason || 'unknown'}</code>`, { parse_mode: 'HTML' });
+        } catch (err) {
+            safeClose(conn);
+            await ctx.reply(`❌ Error switching model: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
 
     } else if (data === 'view_screenshot') {
-        await ctx.reply('📸 Taking screenshot...');
-        const conn = await getConnection();
-        const buf = await cdp.takeScreenshot(conn);
-        conn.ws.close();
-        await ctx.replyWithPhoto({ source: buf });
+        let conn;
+        try {
+            await ctx.reply('📸 Taking screenshot...');
+            conn = await getConnection();
+            const buf = await cdp.takeScreenshot(conn);
+            safeClose(conn);
+            await ctx.replyWithPhoto({ source: buf }, { caption: `Antigravity IDE — ${new Date().toLocaleTimeString()}` });
+        } catch (err) {
+            safeClose(conn);
+            ctx.reply(`❌ Screenshot failed: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
+
+    } else if (data === 'view_diff') {
+        // Take a screenshot — Antigravity shows diffs inline in chat after edits
+        let conn;
+        try {
+            await ctx.reply('🔍 Capturing diff view...');
+            conn = await getConnection();
+            const buf = await cdp.takeScreenshot(conn);
+            safeClose(conn);
+            await ctx.replyWithPhoto({ source: buf }, { caption: '🔍 Diff view — pinch to zoom on mobile' });
+        } catch (err) {
+            safeClose(conn);
+            ctx.reply(`❌ Screenshot failed: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
 
     } else if (data === 'approve_action') {
+        let conn;
         try {
-            const conn = await getConnection();
-            await cdp.clickAllow(conn);
-            conn.ws.close();
-            await ctx.reply('✅ Approved.');
+            conn = await getConnection();
+            const res = await cdp.clickAllow(conn);
+            safeClose(conn);
+            await ctx.reply(res?.ok ? '✅ Approved.' : '⚠️ No approval dialog found (may have already been dismissed).');
         } catch (err) {
-            await ctx.reply(`❌ Failed to approve: ${err.message}`);
+            safeClose(conn);
+            await ctx.reply(`❌ Failed to approve: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
         }
 
     } else if (data === 'reject_action') {
+        let conn;
         try {
-            const conn = await getConnection();
-            await cdp.clickReject(conn);
-            conn.ws.close();
-            await ctx.reply('🚫 Rejected.');
+            conn = await getConnection();
+            const res = await cdp.clickReject(conn);
+            safeClose(conn);
+            await ctx.reply(res?.ok ? '🚫 Rejected.' : '⚠️ No reject button found.');
         } catch (err) {
-            await ctx.reply(`❌ Failed to reject: ${err.message}`);
+            safeClose(conn);
+            await ctx.reply(`❌ Failed to reject: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
         }
+
+    } else if (data === 'confirm_shutdown') {
+        await ctx.reply('🛑 Shutting down all services...');
+        try {
+            await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID, '🛑 Server Control is going offline. Goodbye!');
+        } catch (_) {}
+        exec('systemctl --user stop ag-bot ag-ide ag-xvfb', () => {});
+        setTimeout(() => process.exit(0), 2000);
+
+    } else if (data === 'confirm_restart') {
+        await ctx.reply('🔄 Restarting all services... Watch for the startup message in ~20 seconds.');
+        exec('systemctl --user restart ag-xvfb ag-ide ag-bot', () => {});
+
+    } else if (data === 'cancel_action') {
+        await ctx.reply('✅ Cancelled.');
     }
 });
 
@@ -383,44 +777,44 @@ bot.on('text', async ctx => {
     const text = ctx.message.text;
     const lower = text.toLowerCase().trim();
 
-    // Skip bot commands — already handled above
+    // Skip explicit slash commands — already handled
     if (text.startsWith('/')) return;
 
-    // Smart single-word command routing (no / needed)
-    if (KNOWN_COMMANDS.has(lower)) {
-        const map = {
-            'stop': 'stop', 'status': 'status', 'new': 'new',
-            'screen': 'screen', 'screenshot': 'screenshot',
-            'help': 'help', 'models': 'models',
-            'conversation': 'conversation', 'history': 'conversation',
-            'auto': 'auto',
-        };
+    // Smart single-word command routing
+    if (COMMAND_MAP[lower] !== undefined) {
+        // Re-dispatch as a slash command
         return bot.handleUpdate({
             update_id: ctx.update.update_id,
-            message: { ...ctx.message, text: `/${map[lower]}` }
+            message: { ...ctx.message, text: `/${COMMAND_MAP[lower]}` }
         });
     }
 
-    // Otherwise: send as prompt to the AI
+    // Guard: don't accept prompts while already watching
+    if (state.isWatching) {
+        return ctx.reply('⏳ Agent is busy. Type <code>stop</code> to interrupt.', { parse_mode: 'HTML' });
+    }
+
+    // Send as prompt to the AI
+    let conn;
     try {
-        const conn = await getConnection();
+        conn = await getConnection();
         const res = await cdp.injectPrompt(conn, text);
 
         if (res?.reason === 'busy') {
-            conn.ws.close();
-            return ctx.reply('⏳ Agent is busy. Send `stop` to interrupt.', { parse_mode: 'Markdown' });
+            safeClose(conn);
+            return ctx.reply('⏳ Agent is already running. Type <code>stop</code> to interrupt.', { parse_mode: 'HTML' });
         }
         if (!res?.ok) {
-            conn.ws.close();
-            return ctx.reply('❌ Could not find the AI input box. Make sure a chat is open.');
+            safeClose(conn);
+            return ctx.reply(`❌ Could not inject prompt. Reason: <code>${res?.reason || 'unknown'}</code>\n\nMake sure a conversation is open in the IDE.`, { parse_mode: 'HTML' });
         }
 
-        await ctx.reply('🚀 *Prompt sent!* Agent is running...', { parse_mode: 'Markdown' });
+        state.isWatching = true;
+        await ctx.reply('🚀 <b>Prompt sent!</b> Agent is running...', { parse_mode: 'HTML' });
 
-        // Set up auto-allow watcher during generation
         if (state.autoAllow) startAutoAllowWatcher(conn);
 
-        // Watch for "pending prompts" in manual mode (every 3s)
+        // Manual approval watcher
         let manualWatchInterval = null;
         if (!state.autoAllow) {
             manualWatchInterval = setInterval(async () => {
@@ -430,9 +824,9 @@ bot.on('text', async ctx => {
                         clearInterval(manualWatchInterval);
                         manualWatchInterval = null;
                         await ctx.reply(
-                            `⚠️ *Antigravity needs your approval:*\n_${prompt.label}_`,
+                            `⚠️ <b>Antigravity needs approval:</b>\n<i>${escHtml(prompt.label)}</i>`,
                             {
-                                parse_mode: 'Markdown',
+                                parse_mode: 'HTML',
                                 ...Markup.inlineKeyboard([
                                     Markup.button.callback('✅ Approve', 'approve_action'),
                                     Markup.button.callback('🚫 Reject', 'reject_action'),
@@ -445,19 +839,21 @@ bot.on('text', async ctx => {
         }
 
         await cdp.waitForCompletion(conn,
-            async (responseText) => {
+            async (_responseText) => {
                 if (manualWatchInterval) { clearInterval(manualWatchInterval); manualWatchInterval = null; }
+                if (state.autoAllow) await runFinalAutoApproveSweep(conn);
                 stopAutoAllowWatcher();
-                conn.ws.close();
+                safeClose(conn);
+                state.isWatching = false;
 
                 await ctx.reply(
-                    '✅ *Agent finished!* What would you like to do?',
+                    '✅ <b>Agent finished!</b> What would you like?',
                     {
-                        parse_mode: 'Markdown',
+                        parse_mode: 'HTML',
                         ...Markup.inlineKeyboard([
                             [Markup.button.callback('📄 View Full Response', 'view_response')],
                             [Markup.button.callback('📸 View Screenshot', 'view_screenshot')],
-                            [Markup.button.callback('🔍 View Diff (Screenshot)', 'view_screenshot')]
+                            [Markup.button.callback('🔍 View Diff (Screenshot)', 'view_diff')],
                         ])
                     }
                 );
@@ -465,13 +861,16 @@ bot.on('text', async ctx => {
             async () => {
                 if (manualWatchInterval) { clearInterval(manualWatchInterval); manualWatchInterval = null; }
                 stopAutoAllowWatcher();
-                conn.ws.close();
-                ctx.reply('⏰ Agent timed out after 6 minutes. Use `/screen` to see the current IDE state.', { parse_mode: 'Markdown' });
+                safeClose(conn);
+                state.isWatching = false;
+                ctx.reply('⏰ Agent timed out after 6 minutes. Use <code>/screen</code> to see the current IDE state.', { parse_mode: 'HTML' });
             }
         );
 
     } catch (err) {
-        ctx.reply(`❌ IDE Connection Error: ${err.message}`);
+        safeClose(conn);
+        state.isWatching = false;
+        ctx.reply(`❌ <b>IDE Connection Error:</b> ${escHtml(err.message)}\n\nIs Antigravity running and accessible on the CDP port?`, { parse_mode: 'HTML' });
     }
 });
 
@@ -479,6 +878,7 @@ bot.on('text', async ctx => {
 // Photo/Document handler — Inject file via CDP
 // ---------------------------------------------------------------------------
 bot.on(['photo', 'document'], async ctx => {
+    let conn;
     try {
         let fileId;
         if (ctx.message.photo) fileId = ctx.message.photo.at(-1).file_id;
@@ -487,21 +887,22 @@ bot.on(['photo', 'document'], async ctx => {
 
         await ctx.reply('📥 Downloading file...');
         const fileLink = await ctx.telegram.getFileLink(fileId);
-        const ext = path.extname(fileLink.href) || (ctx.message.photo ? '.jpg' : '');
+        const ext = path.extname(new URL(fileLink.href).pathname) || (ctx.message.photo ? '.jpg' : '.bin');
         const tmpPath = path.join(os.tmpdir(), `ag_upload_${Date.now()}${ext}`);
 
         await downloadFile(fileLink.href, tmpPath);
 
         await ctx.reply('💉 Injecting into IDE...');
-        const conn = await getConnection();
+        conn = await getConnection();
         const res = await cdp.injectFile(conn, tmpPath);
-        conn.ws.close();
+        safeClose(conn);
         fs.unlink(tmpPath, () => {});
 
-        if (res?.ok) ctx.reply('✅ File uploaded into the chat!');
-        else ctx.reply('❌ Upload failed: file input not found. Make sure a chat is open.');
+        if (res?.ok) ctx.reply('✅ File injected into the chat!');
+        else ctx.reply('❌ Could not find the file input. Make sure a conversation is open in the IDE.');
     } catch (err) {
-        ctx.reply(`❌ Error: ${err.message}`);
+        safeClose(conn);
+        ctx.reply(`❌ Error: ${escHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 });
 
@@ -517,23 +918,41 @@ function downloadFile(url, dest) {
 }
 
 // ---------------------------------------------------------------------------
+// Onboarding Auto-Clicker (Background)
+// ---------------------------------------------------------------------------
+setInterval(async () => {
+    let conn;
+    try {
+        conn = await getConnection();
+        const clicked = await cdp.clickOnboardingButtons(conn);
+        safeClose(conn);
+        if (clicked) {
+            console.log('IDE: Clicked onboarding button (Next/Start/Trust)');
+        }
+    } catch (_) {
+        safeClose(conn);
+    }
+}, 5000);
+
+// ---------------------------------------------------------------------------
 // Launch
 // ---------------------------------------------------------------------------
 async function sendStartupMessage() {
     try {
         const workspaceLine = AUTHORIZED_WORKSPACE_ROOT
-            ? `\n🔒 Workspace locked to: \`${AUTHORIZED_WORKSPACE_ROOT}\``
+            ? `\n🔒 Workspace: <code>${AUTHORIZED_WORKSPACE_ROOT}</code>`
             : '\n⚠️ No workspace restriction set.';
         await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID,
-            `🛰️ *Antigravity Server Control Online*${workspaceLine}\n\nSend \`/help\` to see all commands.`,
-            { parse_mode: 'Markdown' }
+            `🛰️ <b>Antigravity Server Control Online</b>${workspaceLine}\n\nSend /help to see all commands.`,
+            { parse_mode: 'HTML' }
         );
     } catch (_) {}
 }
 
-bot.launch()
+bot.launch({ dropPendingUpdates: true })
     .then(() => {
         console.log('✅ Antigravity Server Control bot started.');
+        startIdleAutoAllowWatcher();
         sendStartupMessage();
     })
     .catch(err => {
@@ -544,7 +963,7 @@ bot.launch()
 async function gracefulShutdown(signal) {
     console.log(`\nReceived ${signal}. Shutting down...`);
     try {
-        await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID, `🛑 Antigravity Server Control has shut down (${signal}).`);
+        await bot.telegram.sendMessage(AUTHORIZED_CHAT_ID, `🛑 Server Control shutting down (${signal}).`);
     } catch (_) {}
     bot.stop(signal);
     setTimeout(() => process.exit(0), 2000);

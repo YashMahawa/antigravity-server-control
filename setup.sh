@@ -1,178 +1,257 @@
-#!/bin/bash
-# Antigravity Server Control — Setup Script
-# Generates and installs systemd user services for:
-#   1. Xvfb (virtual display)
-#   2. Antigravity IDE (headless, locked to a single workspace folder)
-#   3. Telegram bot
-#
-# Run with: bash setup.sh
+#!/usr/bin/env bash
 
-set -e
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
-info()  { echo -e "${CYAN}[INFO]${NC}  $1"; }
-ok()    { echo -e "${GREEN}[OK]${NC}    $1"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC}  $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+set -euo pipefail
 
-echo ""
-echo "════════════════════════════════════════════════"
-echo "   🛰  Antigravity Server Control — Setup"
-echo "════════════════════════════════════════════════"
-echo ""
-
-# ── Detect paths ──────────────────────────────────────────────────────────────
 BOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-NODE_BIN="$(which node 2>/dev/null || error 'node not found in PATH. Install Node.js 18+.')"
-AG_BIN="$(which antigravity 2>/dev/null || echo '')"
+ENV_FILE="$BOT_DIR/.env"
+ENV_EXAMPLE="$BOT_DIR/.env.example"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
+DEFAULT_WORKSPACE_ROOT="$(dirname "$BOT_DIR")"
+DEFAULT_INSTANCE_NAME="$(basename "$DEFAULT_WORKSPACE_ROOT" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\{2,\}/-/g; s/^-//; s/-$//')"
+DEFAULT_SERVICE_PREFIX="${SERVICE_PREFIX:-agsc-${DEFAULT_INSTANCE_NAME:-default}}"
+USER_ID="$(id -u)"
+DEFAULT_CDP_PORT="${CDP_PORT:-$((11000 + (USER_ID % 1000)))}"
+DEFAULT_DISPLAY_NUM="${DISPLAY_NUM:-:$((20 + (USER_ID % 100)))}"
+LOCAL_XVFB_ROOT="$BOT_DIR/xvfb_local/root"
+AUTO_ACCEPT=false
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+info() { printf "${CYAN}[INFO]${NC} %s\n" "$1"; }
+ok() { printf "${GREEN}[OK]${NC} %s\n" "$1"; }
+warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$1"; }
+die() { printf "${RED}[ERROR]${NC} %s\n" "$1"; exit 1; }
+
+find_executable() {
+    local name="$1"
+    shift
+    local candidate
+
+    if command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+        return 0
+    fi
+
+    for candidate in "$@"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf "%s\n" "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+current_env_value() {
+    local key="$1"
+    if [[ -f "$ENV_FILE" ]]; then
+        awk -F= -v target="$key" '$1 == target { sub(/^[^=]*=/, "", $0); print $0; exit }' "$ENV_FILE"
+    fi
+}
+
+upsert_env() {
+    local key="$1"
+    local value="$2"
+
+    if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
+        sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
+    else
+        printf "%s=%s\n" "$key" "$value" >> "$ENV_FILE"
+    fi
+}
+
+quote_systemd() {
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/[\"\\$`]/\\&/g')"
+}
+
+prompt_with_default() {
+    local prompt="$1"
+    local default_value="$2"
+    local __resultvar="$3"
+    local input=""
+
+    if [[ "$AUTO_ACCEPT" == "true" ]]; then
+        printf -v "$__resultvar" '%s' "$default_value"
+        return 0
+    fi
+
+    read -rp "$prompt [default: $default_value]: " input
+    printf -v "$__resultvar" '%s' "${input:-$default_value}"
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        -y|--yes) AUTO_ACCEPT=true ;;
+        *)
+            die "Unknown option: $arg. Supported: --yes"
+            ;;
+    esac
+done
+
+echo
+echo "=============================================="
+echo "  Antigravity Server Control Setup"
+echo "=============================================="
+echo
+
 mkdir -p "$SYSTEMD_DIR"
 
-info "Bot directory : $BOT_DIR"
-info "Node.js       : $NODE_BIN"
-
-# ── Ask for workspace folder ───────────────────────────────────────────────────
-echo ""
-echo -e "${YELLOW}━━━ Workspace Isolation ━━━${NC}"
-echo "Antigravity will be locked to open ONLY this folder."
-echo "This prevents the AI from accessing other users' data on the server."
-echo ""
-read -rp "Enter the absolute path of your workspace folder: " WORKSPACE_PATH
-
-# Validate
-if [[ -z "$WORKSPACE_PATH" ]]; then error "Workspace path cannot be empty."; fi
-if [[ ! "$WORKSPACE_PATH" = /* ]]; then error "Path must be absolute (start with /)."; fi
-if [[ ! -d "$WORKSPACE_PATH" ]]; then
-    warn "Directory '$WORKSPACE_PATH' does not exist yet. It will be created."
-    mkdir -p "$WORKSPACE_PATH"
-fi
-ok "Workspace locked to: $WORKSPACE_PATH"
-
-# ── Ask for CDP port ───────────────────────────────────────────────────────────
-echo ""
-read -rp "CDP Debug Port [default: 7800]: " CDP_PORT_INPUT
-CDP_PORT="${CDP_PORT_INPUT:-7800}"
-DISPLAY_NUM=":90"  # Use :90 to avoid collision with other users
-
-# ── Check for Antigravity ─────────────────────────────────────────────────────
-echo ""
-if [[ -z "$AG_BIN" ]]; then
-    warn "Antigravity binary not found in PATH."
-    read -rp "Enter full path to the Antigravity executable: " AG_BIN
-    if [[ ! -x "$AG_BIN" ]]; then error "Antigravity not found or not executable at: $AG_BIN"; fi
-fi
-ok "Antigravity: $AG_BIN"
-
-# ── Check for .env ─────────────────────────────────────────────────────────────
-echo ""
-if [[ ! -f "$BOT_DIR/.env" ]]; then
-    if [[ -f "$BOT_DIR/.env.example" ]]; then
-        cp "$BOT_DIR/.env.example" "$BOT_DIR/.env"
-        warn ".env not found. Created from template. Please edit it now:"
-        echo "  nano $BOT_DIR/.env"
-        echo ""
-        read -rp "Press ENTER after you have filled in BOT_TOKEN and AUTHORIZED_CHAT_ID... "
-    else
-        error ".env file not found. Create it with your BOT_TOKEN and AUTHORIZED_CHAT_ID."
-    fi
+if [[ ! -f "$ENV_FILE" ]]; then
+    [[ -f "$ENV_EXAMPLE" ]] || die ".env.example is missing."
+    cp "$ENV_EXAMPLE" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    warn "Created $ENV_FILE from template."
 fi
 
-# Inject AUTHORIZED_WORKSPACE_ROOT into .env so the bot validates /open commands
-if grep -q "AUTHORIZED_WORKSPACE_ROOT" "$BOT_DIR/.env"; then
-    sed -i "s|AUTHORIZED_WORKSPACE_ROOT=.*|AUTHORIZED_WORKSPACE_ROOT=$WORKSPACE_PATH|" "$BOT_DIR/.env"
-else
-    echo "AUTHORIZED_WORKSPACE_ROOT=$WORKSPACE_PATH" >> "$BOT_DIR/.env"
-fi
-if grep -q "CDP_PORT" "$BOT_DIR/.env"; then
-    sed -i "s|CDP_PORT=.*|CDP_PORT=$CDP_PORT|" "$BOT_DIR/.env"
-else
-    echo "CDP_PORT=$CDP_PORT" >> "$BOT_DIR/.env"
-fi
-ok ".env configured with workspace root and CDP port."
+NODE_BIN="$(command -v node || true)"
+[[ -n "$NODE_BIN" ]] || die "Node.js 18+ is required."
 
-# ── Write service: xvfb ───────────────────────────────────────────────────────
-cat > "$SYSTEMD_DIR/ag-xvfb.service" << EOF
+AG_BIN_DETECTED="$(find_executable antigravity \
+    "$(current_env_value AG_BIN)" \
+    "$HOME/Antigravity/antigravity" \
+    "$HOME/.local/bin/antigravity" \
+    "$HOME/bin/antigravity" || true)"
+
+XVFB_BIN_DETECTED="$(find_executable Xvfb \
+    "$(current_env_value XVFB_BIN)" \
+    "$LOCAL_XVFB_ROOT/usr/bin/Xvfb" \
+    "$BOT_DIR/xvfb_local/usr/bin/Xvfb" || true)"
+
+if [[ -z "$XVFB_BIN_DETECTED" && -d "$BOT_DIR/xvfb_local" ]] && compgen -G "$BOT_DIR/xvfb_local/*.deb" >/dev/null; then
+    info "Preparing local Xvfb bundle from xvfb_local/*.deb ..."
+    bash "$BOT_DIR/scripts/prepare-local-xvfb.sh"
+    XVFB_BIN_DETECTED="$(find_executable Xvfb \
+        "$LOCAL_XVFB_ROOT/usr/bin/Xvfb" \
+        "$BOT_DIR/xvfb_local/usr/bin/Xvfb" || true)"
+fi
+
+echo "Project directory : $BOT_DIR"
+echo "Node.js           : $NODE_BIN"
+echo "Antigravity       : ${AG_BIN_DETECTED:-not found}"
+echo "Xvfb              : ${XVFB_BIN_DETECTED:-not found}"
+echo "Auto-accept       : ${AUTO_ACCEPT}"
+echo
+
+WORKSPACE_ROOT_DEFAULT="$(current_env_value AUTHORIZED_WORKSPACE_ROOT)"
+WORKSPACE_ROOT_DEFAULT="${WORKSPACE_ROOT_DEFAULT:-$DEFAULT_WORKSPACE_ROOT}"
+prompt_with_default "Workspace root" "$WORKSPACE_ROOT_DEFAULT" WORKSPACE_ROOT
+[[ "$WORKSPACE_ROOT" = /* ]] || die "Workspace root must be an absolute path."
+mkdir -p "$WORKSPACE_ROOT"
+
+SERVICE_PREFIX_DEFAULT="$(current_env_value SERVICE_PREFIX)"
+SERVICE_PREFIX_DEFAULT="${SERVICE_PREFIX_DEFAULT:-$DEFAULT_SERVICE_PREFIX}"
+prompt_with_default "Service prefix" "$SERVICE_PREFIX_DEFAULT" SERVICE_PREFIX
+[[ "$SERVICE_PREFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || die "Service prefix may only use letters, numbers, _ and -."
+
+prompt_with_default "Antigravity executable" "${AG_BIN_DETECTED:-none}" AG_BIN
+[[ -n "$AG_BIN" && -x "$AG_BIN" ]] || die "Antigravity executable not found. Set AG_BIN in .env or rerun setup with a valid path."
+
+prompt_with_default "Xvfb executable" "${XVFB_BIN_DETECTED:-none}" XVFB_BIN
+[[ -n "$XVFB_BIN" && -x "$XVFB_BIN" ]] || die "Xvfb executable not found. Install it or provide a local path."
+
+CDP_PORT_DEFAULT="$(current_env_value CDP_PORT)"
+CDP_PORT_DEFAULT="${CDP_PORT_DEFAULT:-$DEFAULT_CDP_PORT}"
+prompt_with_default "CDP port" "$CDP_PORT_DEFAULT" CDP_PORT
+
+DISPLAY_NUM_DEFAULT="$(current_env_value DISPLAY_NUM)"
+DISPLAY_NUM_DEFAULT="${DISPLAY_NUM_DEFAULT:-$DEFAULT_DISPLAY_NUM}"
+prompt_with_default "Display number" "$DISPLAY_NUM_DEFAULT" DISPLAY_NUM
+
+DEFAULT_USER_DATA_DIR="$(current_env_value AG_USER_DATA_DIR)"
+DEFAULT_USER_DATA_DIR="${DEFAULT_USER_DATA_DIR:-$WORKSPACE_ROOT/.antigravity-server-data}"
+prompt_with_default "Antigravity user data directory" "$DEFAULT_USER_DATA_DIR" AG_USER_DATA_DIR
+mkdir -p "$AG_USER_DATA_DIR"
+
+DEFAULT_EXTERNAL_CAPTURE_FILE="$(current_env_value AG_EXTERNAL_OPEN_CAPTURE_FILE)"
+DEFAULT_EXTERNAL_CAPTURE_FILE="${DEFAULT_EXTERNAL_CAPTURE_FILE:-$AG_USER_DATA_DIR/external-open.jsonl}"
+prompt_with_default "External URL capture file" "$DEFAULT_EXTERNAL_CAPTURE_FILE" AG_EXTERNAL_OPEN_CAPTURE_FILE
+
+upsert_env "AUTHORIZED_WORKSPACE_ROOT" "$WORKSPACE_ROOT"
+upsert_env "SERVICE_PREFIX" "$SERVICE_PREFIX"
+upsert_env "AG_BIN" "$AG_BIN"
+upsert_env "XVFB_BIN" "$XVFB_BIN"
+upsert_env "CDP_PORT" "$CDP_PORT"
+upsert_env "DISPLAY_NUM" "$DISPLAY_NUM"
+upsert_env "AG_USER_DATA_DIR" "$AG_USER_DATA_DIR"
+upsert_env "AG_EXTERNAL_OPEN_CAPTURE_FILE" "$AG_EXTERNAL_OPEN_CAPTURE_FILE"
+chmod 600 "$ENV_FILE"
+
+XVFB_SERVICE="${SERVICE_PREFIX}-xvfb"
+IDE_SERVICE="${SERVICE_PREFIX}-ide"
+BOT_SERVICE="${SERVICE_PREFIX}-bot"
+
+cat > "$SYSTEMD_DIR/${XVFB_SERVICE}.service" <<EOF
 [Unit]
-Description=Xvfb Virtual Display for Antigravity
+Description=Virtual display for Antigravity Server Control
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/Xvfb ${DISPLAY_NUM} -ac -screen 0 1920x1080x24
+ExecStart=$(quote_systemd "$XVFB_BIN") $DISPLAY_NUM -ac -screen 0 1920x1080x24
 Restart=on-failure
-RestartSec=3s
+RestartSec=3
 
 [Install]
 WantedBy=default.target
 EOF
-ok "Service written: ag-xvfb.service"
 
-# ── Write service: antigravity IDE (locked to workspace) ──────────────────────
-cat > "$SYSTEMD_DIR/ag-ide.service" << EOF
+cat > "$SYSTEMD_DIR/${IDE_SERVICE}.service" <<EOF
 [Unit]
-Description=Antigravity IDE (Headless, CDP)
-After=ag-xvfb.service
-Requires=ag-xvfb.service
+Description=Antigravity IDE for Antigravity Server Control
+After=${XVFB_SERVICE}.service
+Requires=${XVFB_SERVICE}.service
 
 [Service]
 Type=simple
-Environment=DISPLAY=${DISPLAY_NUM}
-# Launch with explicit workspace folder so the IDE is locked to it at startup.
-# --no-sandbox is required in headless/container environments.
-# --disable-extensions prevents unrelated extensions from running.
-ExecStart=${AG_BIN} "${WORKSPACE_PATH}" --remote-debugging-port=${CDP_PORT} --no-sandbox --disable-extensions --disable-workspace-trust
+Environment=DISPLAY=$DISPLAY_NUM
+Environment=PATH=$BOT_DIR/scripts/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AG_EXTERNAL_OPEN_CAPTURE_FILE=$AG_EXTERNAL_OPEN_CAPTURE_FILE
+ExecStart=$(quote_systemd "$AG_BIN") $(quote_systemd "$WORKSPACE_ROOT") --remote-debugging-port=$CDP_PORT --no-sandbox --user-data-dir=$(quote_systemd "$AG_USER_DATA_DIR") --disable-workspace-trust
 Restart=on-failure
-RestartSec=5s
+RestartSec=5
 
 [Install]
 WantedBy=default.target
 EOF
-ok "Service written: ag-ide.service (locked to $WORKSPACE_PATH)"
 
-# ── Write service: telegram bot ───────────────────────────────────────────────
-cat > "$SYSTEMD_DIR/ag-bot.service" << EOF
+cat > "$SYSTEMD_DIR/${BOT_SERVICE}.service" <<EOF
 [Unit]
-Description=Antigravity Server Control Telegram Bot
-After=ag-ide.service ag-xvfb.service network-online.target
+Description=Telegram bridge for Antigravity Server Control
+After=${IDE_SERVICE}.service network-online.target
 Wants=network-online.target
-Requires=ag-ide.service
+Requires=${IDE_SERVICE}.service
 
 [Service]
 Type=simple
-WorkingDirectory=${BOT_DIR}
-ExecStart=${NODE_BIN} ${BOT_DIR}/index.js
+WorkingDirectory=$BOT_DIR
+ExecStart=$(quote_systemd "$NODE_BIN") $(quote_systemd "$BOT_DIR/index.js")
 Restart=on-failure
-RestartSec=5s
-# Give the IDE time to fully load before the bot tries to connect
-ExecStartPre=/bin/sleep 8
+RestartSec=5
 
 [Install]
 WantedBy=default.target
 EOF
-ok "Service written: ag-bot.service"
 
-# ── Enable & start all services ───────────────────────────────────────────────
-echo ""
-info "Enabling and starting services..."
+info "Reloading user services..."
 systemctl --user daemon-reload
-systemctl --user enable ag-xvfb.service ag-ide.service ag-bot.service
-systemctl --user start ag-xvfb.service
+systemctl --user enable "${XVFB_SERVICE}.service" "${IDE_SERVICE}.service" "${BOT_SERVICE}.service" >/dev/null
 
-info "Waiting for Xvfb to start..."
-sleep 2
-
-systemctl --user start ag-ide.service
-info "Waiting for Antigravity to load (15s)..."
-sleep 15
-
-systemctl --user start ag-bot.service
-
-echo ""
-echo "════════════════════════════════════════════════"
-ok "All services started!"
-echo ""
-echo "Monitor the bot with:  journalctl --user -u ag-bot.service -f"
-echo "Monitor the IDE with:  journalctl --user -u ag-ide.service -f"
-echo "Stop everything with:  systemctl --user stop ag-bot ag-ide ag-xvfb"
-echo "════════════════════════════════════════════════"
-echo ""
-echo -e "${GREEN}✅ Done! Check your Telegram for the startup message.${NC}"
+echo
+warn "Before starting the bot, edit $ENV_FILE and set BOT_TOKEN plus AUTHORIZED_CHAT_ID if you have not done that yet."
+echo "Start services:"
+echo "  systemctl --user start ${XVFB_SERVICE} ${IDE_SERVICE} ${BOT_SERVICE}"
+echo
+echo "Follow logs:"
+echo "  journalctl --user -u ${BOT_SERVICE} -f"
+echo
+echo "Sign-in helper:"
+echo "  npm run auth:url"
+echo
+echo "Smoke test:"
+echo "  npm run smoke"
+echo
+ok "Setup finished."

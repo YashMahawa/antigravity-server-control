@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+capture_file="${AG_EXTERNAL_OPEN_CAPTURE_FILE:-}"
+now="$(date +%s)"
+
+if [[ "${1:-}" == "open" ]] && [[ -n "${2:-}" ]] && [[ -n "$capture_file" ]]; then
+  mkdir -p "$(dirname "$capture_file")"
+  printf '{"ts":%s,"tool":"gio","target":"%s"}\n' "$now" "$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')" >> "$capture_file"
+fi
+
+if [[ "${AG_FORWARD_EXTERNAL_OPEN:-0}" == "1" ]] && [[ -x /usr/bin/gio ]]; then
+  exec /usr/bin/gio "$@"
+fi
+
+if [[ "${1:-}" == "open" ]]; then
+  exit 0
+fi
+
+if [[ -x /usr/bin/gio ]]; then
+  exec /usr/bin/gio "$@"
+fi
+
+exit 0

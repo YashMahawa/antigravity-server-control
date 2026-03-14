@@ -4,3 +4,8 @@ uploads/
 *.png
 *.jpg
 *.jpeg
+*.log
+tmp_*.js
+login_url.txt
+xvfb_local/
+*.tar.gz
